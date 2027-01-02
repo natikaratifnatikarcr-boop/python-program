@@ -1,0 +1,163 @@
+import os, sqlite3
+from functools import wraps
+from flask import Flask, request, session, redirect, jsonify, g
+from werkzeug.security import generate_password_hash, check_password_hash
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "dev-change-me")
+DB = os.environ.get("DATABASE", "app.db")
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB)
+        g.db.row_factory = sqlite3.Row
+    return g.db
+
+@app.teardown_appcontext
+def close_db(_):
+    if "db" in g:
+        g.db.close()
+
+def init_db():
+    db().executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        title TEXT NOT NULL,
+        done INTEGER NOT NULL DEFAULT 0
+    );
+    """)
+    db().commit()
+
+with app.app_context():
+    init_db()
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if "user_id" not in session:
+            if request.path.startswith("/api/"):
+                return jsonify(error="Login required"), 401
+            return redirect("/login")
+        return fn(*args, **kwargs)
+    return wrapper
+
+PAGE = """
+<h1>{title}</h1>
+<form method="post">
+  <input name="email" type="email" placeholder="Email" required>
+  <input name="password" type="password" placeholder="Password" required>
+  <button>{title}</button>
+</form>
+<p>{link}</p>
+"""
+
+@app.route("/")
+@login_required
+def home():
+    return """
+    <h1>My Tasks</h1>
+    <input id="title" placeholder="New task">
+    <button onclick="addTask()">Add</button>
+    <ul id="tasks"></ul>
+    <a href="/logout">Logout</a>
+    <script>
+    async function load() {
+      const tasks = await (await fetch('/api/tasks')).json();
+      document.getElementById('tasks').innerHTML =
+        tasks.map(t => `<li>${t.title} ${t.done ? '(done)' : ''}
+          <button onclick="toggle(${t.id}, ${t.done ? 0 : 1})">Toggle</button>
+          <button onclick="removeTask(${t.id})">Delete</button></li>`).join('');
+    }
+    async function addTask() {
+      await fetch('/api/tasks', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({title: document.getElementById('title').value})});
+      load();
+    }
+    async function toggle(id, done) {
+      await fetch('/api/tasks/' + id, {method:'PATCH', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({done})});
+      load();
+    }
+    async function removeTask(id) {
+      await fetch('/api/tasks/' + id, {method:'DELETE'});
+      load();
+    }
+    load();
+    </script>
+    """
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "POST":
+        email = request.form["email"].strip().lower()
+        password = generate_password_hash(request.form["password"])
+        try:
+            cur = db().execute(
+                "INSERT INTO users(email, password) VALUES (?, ?)", (email, password))
+            db().commit()
+        except sqlite3.IntegrityError:
+            return "Email already registered", 400
+        session["user_id"] = cur.lastrowid
+        return redirect("/")
+    return PAGE.format(title="Sign up", link='<a href="/login">Login</a>')
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = db().execute("SELECT * FROM users WHERE email=?",
+            (request.form["email"].strip().lower(),)).fetchone()
+        if user and check_password_hash(user["password"], request.form["password"]):
+            session["user_id"] = user["id"]
+            return redirect("/")
+        return "Invalid email or password", 401
+    return PAGE.format(title="Login", link='<a href="/signup">Sign up</a>')
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+# REST API
+@app.get("/api/tasks")
+@login_required
+def list_tasks():
+    rows = db().execute("SELECT * FROM tasks WHERE user_id=? ORDER BY id DESC",
+                         (session["user_id"],)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.post("/api/tasks")
+@login_required
+def create_task():
+    title = (request.get_json(silent=True) or {}).get("title", "").strip()
+    if not title:
+        return jsonify(error="title is required"), 400
+    cur = db().execute("INSERT INTO tasks(user_id, title) VALUES (?, ?)",
+                        (session["user_id"], title))
+    db().commit()
+    return jsonify(id=cur.lastrowid, title=title, done=0), 201
+
+@app.patch("/api/tasks/<int:task_id>")
+@login_required
+def update_task(task_id):
+    data = request.get_json(silent=True) or {}
+    db().execute("UPDATE tasks SET done=? WHERE id=? AND user_id=?",
+                 (1 if data.get("done") else 0, task_id, session["user_id"]))
+    db().commit()
+    return jsonify(ok=True)
+
+@app.delete("/api/tasks/<int:task_id>")
+@login_required
+def delete_task(task_id):
+    db().execute("DELETE FROM tasks WHERE id=? AND user_id=?",
+                 (task_id, session["user_id"]))
+    db().commit()
+    return "", 204
+
+if __name__ == "__main__":
+    app.run(debug=True, port=int(os.environ.get("PORT", 5000)))
